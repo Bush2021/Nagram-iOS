@@ -57,37 +57,23 @@ public enum NagramPangu {
     }
 
     public static func transform(_ text: String, protectedUtf16Ranges: [Range<Int>]) -> NagramPanguTransform {
-        guard text.count > 1 else {
-            return NagramPanguTransform(text: text, insertedUtf16Offsets: [])
-        }
-
-        let protectedUtf16Ranges = normalizedProtectedUtf16Ranges(protectedUtf16Ranges, textLength: text.utf16.count)
-        var result = String()
-        result.reserveCapacity(text.count)
-
-        var insertedUtf16Offsets: [Int] = []
-        var index = text.startIndex
-        while index < text.endIndex {
-            let current = text[index]
-            result.append(current)
-
-            let nextIndex = text.index(after: index)
-            if nextIndex < text.endIndex {
-                let next = text[nextIndex]
-                let nextUtf16Offset = nextIndex.utf16Offset(in: text)
-                if shouldInsertSpace(between: current, and: next) && !isProtectedInsertionOffset(nextUtf16Offset, ranges: protectedUtf16Ranges) {
-                    result.append(" ")
-                    insertedUtf16Offsets.append(nextUtf16Offset)
-                }
-            }
-
-            index = nextIndex
-        }
-
+        let utf16Count = text.utf16.count
+        let insertedUtf16Offsets = self.insertionUtf16Offsets(text, utf16Count: utf16Count, protectedUtf16Ranges: protectedUtf16Ranges)
         if insertedUtf16Offsets.isEmpty {
             return NagramPanguTransform(text: text, insertedUtf16Offsets: [])
         }
-        return NagramPanguTransform(text: result, insertedUtf16Offsets: insertedUtf16Offsets)
+
+        var units: [UInt16] = []
+        units.reserveCapacity(utf16Count + insertedUtf16Offsets.count)
+        var nextInsertion = 0
+        for (offset, unit) in text.utf16.enumerated() {
+            if nextInsertion < insertedUtf16Offsets.count && insertedUtf16Offsets[nextInsertion] == offset {
+                units.append(0x20)
+                nextInsertion += 1
+            }
+            units.append(unit)
+        }
+        return NagramPanguTransform(text: String(decoding: units, as: UTF16.self), insertedUtf16Offsets: insertedUtf16Offsets)
     }
 
     public static func transform(_ attributedText: NSAttributedString) -> NSAttributedString {
@@ -95,16 +81,21 @@ public enum NagramPangu {
     }
 
     public static func transform(_ attributedText: NSAttributedString, protectedUtf16Ranges: [Range<Int>]) -> NSAttributedString {
-        let transform = self.transform(attributedText.string, protectedUtf16Ranges: protectedUtf16Ranges)
-        guard !transform.insertedUtf16Offsets.isEmpty else {
+        let insertedUtf16Offsets = self.insertionUtf16Offsets(attributedText.string, utf16Count: attributedText.length, protectedUtf16Ranges: protectedUtf16Ranges)
+        guard !insertedUtf16Offsets.isEmpty else {
             return attributedText
         }
 
-        let result = NSMutableAttributedString(attributedString: attributedText)
-        for (index, offset) in transform.insertedUtf16Offsets.enumerated() {
-            let insertionIndex = offset + index
-            result.insert(NSAttributedString(string: " ", attributes: self.insertedSpaceAttributes(in: result, at: insertionIndex)), at: insertionIndex)
+        let result = NSMutableAttributedString()
+        result.beginEditing()
+        var location = 0
+        for offset in insertedUtf16Offsets {
+            result.append(attributedText.attributedSubstring(from: NSRange(location: location, length: offset - location)))
+            result.append(NSAttributedString(string: " ", attributes: self.insertedSpaceAttributes(attributedText.attributes(at: offset - 1, effectiveRange: nil))))
+            location = offset
         }
+        result.append(attributedText.attributedSubstring(from: NSRange(location: location, length: attributedText.length - location)))
+        result.endEditing()
         return result
     }
 
@@ -169,17 +160,8 @@ public enum NagramPangu {
         return ranges
     }
 
-    private static func insertedSpaceAttributes(in attributedText: NSAttributedString, at index: Int) -> [NSAttributedString.Key: Any] {
-        var attributes: [NSAttributedString.Key: Any]
-        if index > 0 {
-            attributes = attributedText.attributes(at: index - 1, effectiveRange: nil)
-        } else if index < attributedText.length {
-            attributes = attributedText.attributes(at: index, effectiveRange: nil)
-        } else {
-            attributes = [:]
-        }
-        attributes = attributes.filter { !self.isProtectedAttribute(key: $0.key, value: $0.value) }
-        return attributes
+    private static func insertedSpaceAttributes(_ attributes: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] {
+        return attributes.filter { !self.isProtectedAttribute(key: $0.key, value: $0.value) }
     }
 
     private static func isProtectedAttribute(key: NSAttributedString.Key, value: Any) -> Bool {
@@ -224,55 +206,65 @@ public enum NagramPangu {
         return merged
     }
 
-    private static func isProtectedInsertionOffset(_ offset: Int, ranges: [Range<Int>]) -> Bool {
-        for range in ranges {
-            if offset <= range.lowerBound {
-                return false
+    private enum ScriptClass {
+        case other
+        case cjk
+        case westernAlphanumeric
+    }
+
+    // Every range is in the BMP outside the surrogates, so one UTF-16 unit is the whole scalar.
+    private static func scriptClass(_ unit: UInt16) -> ScriptClass {
+        if (unit >= 0x30 && unit <= 0x39) || (unit >= 0x41 && unit <= 0x5A) || (unit >= 0x61 && unit <= 0x7A) {
+            return .westernAlphanumeric
+        }
+        if (unit >= 0x3040 && unit <= 0x30FF)
+            || (unit >= 0x3400 && unit <= 0x4DBF)
+            || (unit >= 0x4E00 && unit <= 0x9FFF)
+            || (unit >= 0xAC00 && unit <= 0xD7AF)
+            || (unit >= 0xF900 && unit <= 0xFAFF) {
+            return .cjk
+        }
+        return .other
+    }
+
+    private static func insertionUtf16Offsets(_ text: String, utf16Count: Int, protectedUtf16Ranges: [Range<Int>]) -> [Int] {
+        let utf16 = text.utf16
+        var candidates: [(offset: Int, previous: String.Index, current: String.Index, next: String.Index)] = []
+        var previousClass = ScriptClass.other
+        var previousIndex = utf16.startIndex
+        var index = utf16.startIndex
+        var offset = 0
+        while index != utf16.endIndex {
+            let currentClass = self.scriptClass(utf16[index])
+            let nextIndex = utf16.index(after: index)
+            if (previousClass == .cjk && currentClass == .westernAlphanumeric) || (previousClass == .westernAlphanumeric && currentClass == .cjk) {
+                candidates.append((offset, previousIndex, index, nextIndex))
             }
-            if offset < range.upperBound {
-                return true
+            previousClass = currentClass
+            previousIndex = index
+            index = nextIndex
+            offset += 1
+        }
+        if candidates.isEmpty {
+            return []
+        }
+
+        let protectedUtf16Ranges = self.normalizedProtectedUtf16Ranges(protectedUtf16Ranges, textLength: utf16Count)
+        var result: [Int] = []
+        var rangeIndex = 0
+        for candidate in candidates {
+            while rangeIndex < protectedUtf16Ranges.count && protectedUtf16Ranges[rangeIndex].upperBound <= candidate.offset {
+                rangeIndex += 1
             }
+            if rangeIndex < protectedUtf16Ranges.count && protectedUtf16Ranges[rangeIndex].lowerBound < candidate.offset {
+                continue
+            }
+            // Spacing applies only between characters of one scalar each; a combining mark or a Hangul jamo joins its neighbour into a longer character.
+            guard String.Index(candidate.previous, within: text) != nil, String.Index(candidate.current, within: text) != nil, String.Index(candidate.next, within: text) != nil else {
+                continue
+            }
+            result.append(candidate.offset)
         }
-        return false
-    }
-
-    private static func shouldInsertSpace(between left: Character, and right: Character) -> Bool {
-        if isWhitespace(left) || isWhitespace(right) {
-            return false
-        }
-
-        return (isCJK(left) && isWesternAlphanumeric(right)) || (isWesternAlphanumeric(left) && isCJK(right))
-    }
-
-    private static func isWhitespace(_ character: Character) -> Bool {
-        return character.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
-    }
-
-    private static func isWesternAlphanumeric(_ character: Character) -> Bool {
-        guard character.unicodeScalars.count == 1, let scalar = character.unicodeScalars.first else {
-            return false
-        }
-        switch scalar.value {
-        case 0x30 ... 0x39, 0x41 ... 0x5A, 0x61 ... 0x7A:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isCJK(_ character: Character) -> Bool {
-        guard character.unicodeScalars.count == 1, let scalar = character.unicodeScalars.first else {
-            return false
-        }
-        switch scalar.value {
-        case 0x3040 ... 0x30FF,
-             0x3400 ... 0x4DBF,
-             0x4E00 ... 0x9FFF,
-             0xAC00 ... 0xD7AF,
-             0xF900 ... 0xFAFF:
-            return true
-        default:
-            return false
-        }
+        return result
     }
 }
