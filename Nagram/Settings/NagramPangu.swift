@@ -81,20 +81,26 @@ public enum NagramPangu {
     }
 
     public static func transform(_ attributedText: NSAttributedString, protectedUtf16Ranges: [Range<Int>]) -> NSAttributedString {
-        let insertedUtf16Offsets = self.insertionUtf16Offsets(attributedText.string, utf16Count: attributedText.length, protectedUtf16Ranges: protectedUtf16Ranges)
+        let transform = self.transform(attributedText.string, protectedUtf16Ranges: protectedUtf16Ranges)
+        let insertedUtf16Offsets = transform.insertedUtf16Offsets
         guard !insertedUtf16Offsets.isEmpty else {
             return attributedText
         }
 
-        let result = NSMutableAttributedString()
+        // Splicing the spaces into a copy shifts the tail once per space; laying the shifted runs onto the final string does not.
+        let result = NSMutableAttributedString(string: transform.text)
         result.beginEditing()
-        var location = 0
-        for offset in insertedUtf16Offsets {
-            result.append(attributedText.attributedSubstring(from: NSRange(location: location, length: offset - location)))
-            result.append(NSAttributedString(string: " ", attributes: self.insertedSpaceAttributes(attributedText.attributes(at: offset - 1, effectiveRange: nil))))
-            location = offset
+        attributedText.enumerateAttributes(in: NSRange(location: 0, length: attributedText.length), options: []) { attributes, range, _ in
+            guard !attributes.isEmpty else {
+                return
+            }
+            let shifted = self.transformRange(range.lowerBound ..< range.upperBound, insertedUtf16Offsets: insertedUtf16Offsets)
+            result.setAttributes(attributes, range: NSRange(location: shifted.lowerBound, length: shifted.count))
         }
-        result.append(attributedText.attributedSubstring(from: NSRange(location: location, length: attributedText.length - location)))
+        for (index, offset) in insertedUtf16Offsets.enumerated() {
+            let attributes = self.insertedSpaceAttributes(attributedText.attributes(at: offset - 1, effectiveRange: nil))
+            result.setAttributes(attributes, range: NSRange(location: offset + index, length: 1))
+        }
         result.endEditing()
         return result
     }
@@ -104,9 +110,23 @@ public enum NagramPangu {
             return range
         }
 
-        let lowerBound = range.lowerBound + insertedUtf16Offsets.filter { $0 <= range.lowerBound }.count
-        let upperBound = range.upperBound + insertedUtf16Offsets.filter { $0 < range.upperBound }.count
+        let lowerBound = range.lowerBound + self.countOffsets(insertedUtf16Offsets, through: range.lowerBound)
+        let upperBound = range.upperBound + self.countOffsets(insertedUtf16Offsets, through: range.upperBound - 1)
         return lowerBound ..< max(lowerBound, upperBound)
+    }
+
+    private static func countOffsets(_ offsets: [Int], through value: Int) -> Int {
+        var low = 0
+        var high = offsets.count
+        while low < high {
+            let middle = (low + high) / 2
+            if offsets[middle] <= value {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return low
     }
 
     /// Map a display-string UTF-16 range back to the original string before pangu spaces were inserted.

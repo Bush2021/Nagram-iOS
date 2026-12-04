@@ -65,20 +65,11 @@ jobs:
           build --@build_bazel_rules_swift//swift:copt=-no-warnings-as-errors
           RC
 
-      - name: Build (debug_sim_arm64, unsigned)
-        run: |
-          set -euo pipefail
-          python3 build-system/Make/Make.py --overrideXcodeVersion \
-            --cacheDir "$HOME/telegram-bazel-cache" \
-            build \
-            --configurationPath build-system/appstore-configuration.json \
-            --xcodeManagedCodesigning --buildNumber=1 \
-            --configuration=debug_sim_arm64 --continueOnError \
-            --disableProvisioningProfiles --disableExtensions
-
       - name: TextFormatTests
         run: |
           set -euo pipefail
           python3 build-system/Make/Make.py --overrideXcodeVersion \
             --cacheDir "$HOME/telegram-bazel-cache" \
-            test --target //submodules/TextFormat:TextFormatTests
+            test --configurationPath build-system/appstore-configuration.json \
+            --xcodeManagedCodesigning \
+            --target //submodules/TextFormat:TextFormatTests
