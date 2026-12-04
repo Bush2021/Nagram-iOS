@@ -68,6 +68,8 @@ jobs:
       - name: TextFormatTests
         run: |
           set -euo pipefail
+          # The runner image ships only iOS 27 simulators; the BUILD pins 26.5.
+          sed -i '' 's/os_version = "26.5"/os_version = "27.2"/' submodules/TextFormat/BUILD
           python3 build-system/Make/Make.py --overrideXcodeVersion \
             --cacheDir "$HOME/telegram-bazel-cache" \
             test --configurationPath build-system/appstore-configuration.json \
